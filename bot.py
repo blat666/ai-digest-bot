@@ -68,7 +68,6 @@ STOP_WORDS = {
 app = Flask(__name__)
 
 
-# ---- Работа с историей (SQLite) ----
 def init_db():
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
@@ -111,7 +110,6 @@ def _tokenize(text: str) -> set[str]:
 
 
 def is_duplicate_topic(new_title: str, recent_titles: list[str]) -> bool:
-    """Проверяет, не публиковалась ли уже новость на эту же тему из другого источника."""
     new_tokens = _tokenize(new_title)
     if len(new_tokens) < 2:
         return False
@@ -146,14 +144,28 @@ def clean_html(text: str) -> str:
 
 
 def is_russian(text: str) -> bool:
-    """Считаем текст русским, только если кириллицы больше, чем латиницы."""
     cyrillic = len(re.findall(r"[а-яА-ЯёЁ]", text))
     latin = len(re.findall(r"[a-zA-Z]", text))
     return cyrillic > latin
 
 
+def _parse_gemini_reply(reply: str) -> dict:
+    result = {"title": "", "body": "", "takeaway": "", "tag": "#нейросети"}
+    for line in reply.splitlines():
+        if line.startswith("TITLE:"):
+            result["title"] = line.replace("TITLE:", "", 1).strip()
+        elif line.startswith("BODY:"):
+            result["body"] = line.replace("BODY:", "", 1).strip()
+        elif line.startswith("TAKEAWAY:"):
+            result["takeaway"] = line.replace("TAKEAWAY:", "", 1).strip()
+        elif line.startswith("TAG:"):
+            tag = line.replace("TAG:", "", 1).strip().split()[0]
+            if tag.startswith("#"):
+                result["tag"] = tag
+    return result
+
+
 def _rewrite_with_gemini(title: str, summary: str, category: str) -> dict | None:
-    """Переводит и упаковывает пост в живой авторский формат через Gemini API."""
     if not GEMINI_API_KEY:
         return None
 
@@ -196,17 +208,255 @@ def _rewrite_with_gemini(title: str, summary: str, category: str) -> dict | None
             if resp.status_code == 200:
                 data = resp.json()
                 reply = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-                result = {"title": "", "body": "", "takeaway": "", "tag": "#нейросети"}
-                for line in reply.splitlines():
-                    if line.startswith("TITLE:"):
-                        result["title"] = line.replace("TITLE:", "", 1).strip()
-                    elif line.startswith("BODY:"):
-                        result["body"] = line.replace("BODY:", "", 1).strip()
-                    elif line.startswith("TAKEAWAY:"):
-                        result["takeaway"] = line.replace("TAKEAWAY:", "", 1).strip()
-                    elif line.startswith("TAG:"):
-                        tag = line.replace("TAG:", "", 1).strip().split()[0]
-                        if tag.startswith("#"):
-                            result["tag"] = tag
-                if result["title"]:
-                    return result
+                parsed = _parse_gemini_reply(reply)
+                if parsed["title"]:
+                    return parsed
+            elif resp.status_code != 404:
+                print(f"Gemini ({model}) ошибка {resp.status_code}: {resp.text[:150]}", flush=True)
+        except Exception as e:
+            print(f"Gemini ({model}) исключение: {e}", flush=True)
+
+    return None
+
+
+def _translate_fallback(text: str) -> str:
+    if not text or is_russian(text):
+        return text
+    try:
+        return GoogleTranslator(source="en", target="ru").translate(text[:450]) or text
+    except Exception as e:
+        print(f"Google fallback ошибка: {e}", flush=True)
+        return text
+
+
+def format_post_content(item: dict) -> tuple[str, str]:
+    rewritten = _rewrite_with_gemini(item["title"], item["summary"], item["category"])
+
+    if rewritten:
+        clean_title = rewritten["title"]
+        safe_title = html.escape(clean_title)
+        safe_body = html.escape(rewritten["body"])
+        safe_takeaway = html.escape(rewritten["takeaway"])
+        safe_tag = html.escape(rewritten["tag"])
+
+        parts = [f"<b>{safe_title}</b>"]
+        if safe_body:
+            parts.append(safe_body)
+        if safe_takeaway:
+            parts.append(f"💡 <i>{safe_takeaway}</i>")
+
+        link_label = "Смотреть тред" if "reddit.com" in item["link"] else "Читать источник"
+        footer = f'{safe_tag} · <a href="{item["link"]}">{link_label}</a>'
+        parts.append(footer)
+
+        return clean_title, "\n\n".join(parts)
+
+    title_ru = _translate_fallback(item["title"])
+    summary_ru = _translate_fallback(item["summary"]) if item["summary"] else ""
+    safe_title = html.escape(title_ru)
+    safe_summary = html.escape(summary_ru)
+    tag = "#юмор" if item["category"] == "fun" else "#новости"
+
+    parts = [f"<b>{safe_title}</b>"]
+    if safe_summary:
+        parts.append(safe_summary)
+    parts.append(f'{tag} · <a href="{item["link"]}">Источник</a>')
+
+    return title_ru, "\n\n".join(parts)
+
+
+def extract_image_from_entry(entry, link: str) -> str | None:
+    if any(domain in link for domain in ["i.redd.it", "i.imgur.com"]):
+        return link
+
+    media_content = entry.get("media_content", [])
+    for media in media_content:
+        url = media.get("url", "")
+        if url and ("image" in media.get("type", "image") or url.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))):
+            return url
+
+    media_thumb = entry.get("media_thumbnail", [])
+    if media_thumb and media_thumb[0].get("url"):
+        return media_thumb[0]["url"]
+
+    for enc in entry.get("enclosures", []):
+        if "image" in enc.get("type", "") and enc.get("href"):
+            return enc["href"]
+
+    raw_html = ""
+    if entry.get("content"):
+        raw_html += entry["content"][0].get("value", "")
+    raw_html += entry.get("summary", "")
+
+    if "<img" in raw_html:
+        soup = BeautifulSoup(raw_html, "html.parser")
+        for img in soup.find_all("img"):
+            src = img.get("src", "")
+            if src.startswith("http") and not any(x in src.lower() for x in ["pixel", "tracker", "1x1", "avatar", "thumb"]):
+                return src
+
+    if "reddit.com" not in link:
+        try:
+            resp = requests.get(link, headers=HEADERS, timeout=7)
+            if resp.status_code == 200:
+                soup = BeautifulSoup(resp.text, "html.parser")
+                og_img = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "twitter:image"})
+                if og_img and og_img.get("content", "").startswith("http"):
+                    return og_img["content"]
+        except Exception as e:
+            print(f"Не удалось получить og:image для {link}: {e}", flush=True)
+
+    return None
+
+
+def fetch_fresh_items():
+    now = datetime.now(timezone.utc)
+    threshold = now - timedelta(hours=FRESH_HOURS)
+    items = []
+
+    for source, (url, category) in RSS_FEEDS.items():
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=10)
+            feed = feedparser.parse(resp.text)
+
+            limit = 2 if "reddit.com" in url else 10
+
+            for entry in feed.entries[:limit]:
+                link = entry.get("link", "").strip()
+                if not link or is_url_seen(link):
+                    continue
+
+                published = entry.get("published_parsed") or entry.get("updated_parsed")
+                if published:
+                    pub_dt = datetime(*published[:6], tzinfo=timezone.utc)
+                    if pub_dt < threshold:
+                        continue
+                    sort_key = pub_dt
+                else:
+                    sort_key = now
+
+                title = clean_html(entry.get("title", ""))[:220]
+
+                if "reddit.com" in url:
+                    summary = ""
+                else:
+                    summary = clean_html(entry.get("summary", ""))[:450]
+
+                items.append({
+                    "source": source,
+                    "category": category,
+                    "title": title,
+                    "summary": summary,
+                    "link": link,
+                    "entry": entry,
+                    "sort_key": sort_key,
+                })
+        except Exception as e:
+            print(f"Ошибка RSS {source}: {e}", flush=True)
+
+    items.sort(key=lambda x: x["sort_key"], reverse=True)
+    return items
+
+
+async def post_news(bot: Bot):
+    items = await asyncio.to_thread(fetch_fresh_items)
+    if not items:
+        print("Нет свежих новостей", flush=True)
+        return
+
+    print(f"Найдено {len(items)} свежих", flush=True)
+    recent_titles = get_recent_titles(40)
+    published_count = 0
+
+    for item in items:
+        if published_count >= MAX_POSTS_PER_RUN:
+            break
+
+        if is_duplicate_topic(item["title"], recent_titles):
+            mark_as_seen(item["link"], item["title"])
+            print(f"Пропущен дубль темы (оригинал): {item['title'][:55]}", flush=True)
+            continue
+
+        image_url = await asyncio.to_thread(
+            extract_image_from_entry, item["entry"], item["link"]
+        )
+
+        if "reddit.com" in item["link"] and not image_url:
+            mark_as_seen(item["link"], item["title"])
+            print(f"Пропущен пост Reddit без картинки: {item['title'][:50]}", flush=True)
+            continue
+
+        title_ru, post_text = await asyncio.to_thread(format_post_content, item)
+
+        if is_duplicate_topic(title_ru, recent_titles):
+            mark_as_seen(item["link"], title_ru)
+            print(f"Пропущен дубль темы (перевод): {title_ru[:55]}", flush=True)
+            continue
+
+        sent = False
+        if image_url:
+            try:
+                await bot.send_photo(
+                    CHANNEL_ID,
+                    photo=image_url,
+                    caption=post_text[:1024],
+                    parse_mode=ParseMode.HTML,
+                )
+                sent = True
+            except Exception as e:
+                print(f"Не удалось отправить фото ({image_url}), шлю текстом: {e}", flush=True)
+
+        if not sent:
+            try:
+                await bot.send_message(
+                    CHANNEL_ID,
+                    post_text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                sent = True
+            except Exception as e:
+                print(f"Ошибка отправки сообщения: {e}", flush=True)
+
+        if sent:
+            mark_as_seen(item["link"], title_ru)
+            recent_titles.insert(0, title_ru)
+            published_count += 1
+            print(f"Опубликовано ({'с фото' if image_url else 'без фото'}): {title_ru[:60]}", flush=True)
+
+        await asyncio.sleep(3)
+
+
+async def run_bot():
+    try:
+        init_db()
+        print(f"Старт бота. CHANNEL_ID={CHANNEL_ID}", flush=True)
+        bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+        me = await bot.get_me()
+        print(f"Токен действителен: @{me.username}", flush=True)
+
+        scheduler = AsyncIOScheduler()
+        scheduler.add_job(
+            post_news,
+            "interval",
+            minutes=POST_INTERVAL_MINUTES,
+            args=[bot],
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.start()
+        print(f"Бот запущен, постинг каждые {POST_INTERVAL_MINUTES} мин.", flush=True)
+
+        await asyncio.Event().wait()
+    except Exception as e:
+        print(f"КРИТИЧЕСКАЯ ОШИБКА: {e}", flush=True)
+
+
+def start_bot_thread():
+    asyncio.run(run_bot())
+
+
+if __name__ == "__main__":
+    bot_thread = threading.Thread(target=start_bot_thread, daemon=True)
+    bot_thread.start()
+    app.run(host="0.0.0.0", port=PORT)

@@ -1,11 +1,15 @@
 import asyncio
+import html
 import os
 import re
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import feedparser
-from deep_translator import GoogleTranslator
+import requests
+from bs4 import BeautifulSoup
+from deep_translator import GoogleTranslator, MyMemoryTranslator
 from flask import Flask
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
@@ -35,6 +39,13 @@ MAX_POSTS_PER_RUN = 3
 FRESH_HOURS = 24
 POST_INTERVAL_MINUTES = 1
 
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+}
+
 app = Flask(__name__)
 seen_urls = set()
 
@@ -50,20 +61,92 @@ def health():
 
 
 def clean_html(text: str) -> str:
-    text = re.sub(r"<[^>]+>", "", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
-
-
-def translate_to_russian(text: str) -> str:
-    """Переводит текст на русский. Если не удалось — возвращает оригинал."""
     if not text:
-        return text
+        return ""
+    soup = BeautifulSoup(text, "html.parser")
+    cleaned = soup.get_text(" ", strip=True)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def is_russian(text: str) -> bool:
+    """Проверяет, содержит ли текст кириллицу."""
+    return bool(re.search(r"[а-яА-ЯёЁ]", text))
+
+
+def translate_pair(title: str, summary: str) -> tuple[str, str]:
+    """Переводит заголовок и описание одним запросом с запасным переводчиком."""
+    combined = f"{title}\n|||\n{summary}"
+    if is_russian(combined):
+        return title, summary
+
+    translated = None
+
+    # 1. Основной переводчик (MyMemory не банит IP серверов Render так жестко, как Google)
     try:
-        return GoogleTranslator(source="auto", target="ru").translate(text=text)
+        translated = MyMemoryTranslator(source="en-US", target="ru-RU").translate(combined)
     except Exception as e:
-        print(f"Ошибка перевода: {e}", flush=True)
-        return text
+        print(f"MyMemory ошибка: {e}", flush=True)
+
+    # 2. Запасной переводчик (Google) с паузой
+    if not translated:
+        try:
+            time.sleep(1.5)
+            translated = GoogleTranslator(source="en", target="ru").translate(combined)
+        except Exception as e:
+            print(f"Google ошибка: {e}", flush=True)
+
+    if translated and "|||" in translated:
+        parts = translated.split("|||", 1)
+        return parts[0].strip(), parts[1].strip()
+
+    return title, summary
+
+
+def extract_image_from_entry(entry, link: str) -> str | None:
+    """Достаёт URL картинки из RSS-записи, а если там нет — из og:image самой статьи."""
+    # 1. media_content
+    media_content = entry.get("media_content", [])
+    for media in media_content:
+        url = media.get("url", "")
+        if url and ("image" in media.get("type", "image") or url.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))):
+            return url
+
+    # 2. media_thumbnail
+    media_thumb = entry.get("media_thumbnail", [])
+    if media_thumb and media_thumb[0].get("url"):
+        return media_thumb[0]["url"]
+
+    # 3. enclosures
+    for enc in entry.get("enclosures", []):
+        if "image" in enc.get("type", "") and enc.get("href"):
+            return enc["href"]
+
+    # 4. Тег <img> внутри HTML-описания или контента в RSS
+    raw_html = ""
+    if entry.get("content"):
+        raw_html += entry["content"][0].get("value", "")
+    raw_html += entry.get("summary", "")
+
+    if "<img" in raw_html:
+        soup = BeautifulSoup(raw_html, "html.parser")
+        for img in soup.find_all("img"):
+            src = img.get("src", "")
+            # Отсеиваем трекинговые пиксели 1x1
+            if src.startswith("http") and not any(x in src.lower() for x in ["pixel", "tracker", "1x1", "avatar"]):
+                return src
+
+    # 5. Фоллбэк: парсим og:image со страницы первоисточника
+    try:
+        resp = requests.get(link, headers=HEADERS, timeout=7)
+        if resp.status_code == 200:
+            soup = BeautifulSoup(resp.text, "html.parser")
+            og_img = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "twitter:image"})
+            if og_img and og_img.get("content", "").startswith("http"):
+                return og_img["content"]
+    except Exception as e:
+        print(f"Не удалось получить og:image для {link}: {e}", flush=True)
+
+    return None
 
 
 def fetch_fresh_items():
@@ -96,6 +179,7 @@ def fetch_fresh_items():
                     "title": title,
                     "summary": summary,
                     "link": link,
+                    "entry": entry,
                     "sort_key": sort_key,
                 })
         except Exception as e:
@@ -115,27 +199,56 @@ async def post_news(bot: Bot):
     print(f"Найдено {len(items)} свежих, публикую {len(posts)}", flush=True)
 
     for item in posts:
-        # Переводим заголовок и описание на русский
-        title_ru = translate_to_russian(item["title"])
-        summary_ru = translate_to_russian(item["summary"])
+        # Переводим заголовок и описание одним запросом (только если текст не на русском)
+        title_ru, summary_ru = await asyncio.to_thread(
+            translate_pair, item["title"], item["summary"]
+        )
+
+        # Ищем картинку только для тех постов, которые реально идут в публикацию
+        image_url = await asyncio.to_thread(
+            extract_image_from_entry, item["entry"], item["link"]
+        )
+
+        safe_source = html.escape(item["source"])
+        safe_title = html.escape(title_ru)
+        safe_summary = html.escape(summary_ru)
 
         text = (
-            f"🤖 <b>{item['source']}</b>\n\n"
-            f"<b>{title_ru}</b>\n\n"
-            f"{summary_ru}\n\n"
+            f"🤖 <b>{safe_source}</b>\n\n"
+            f"<b>{safe_title}</b>\n\n"
+            f"{safe_summary}\n\n"
             f'🔗 <a href="{item["link"]}">Читать полностью</a>'
         )
-        try:
-            await bot.send_message(
-                CHANNEL_ID,
-                text,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
+
+        sent = False
+        if image_url:
+            try:
+                await bot.send_photo(
+                    CHANNEL_ID,
+                    photo=image_url,
+                    caption=text,
+                    parse_mode=ParseMode.HTML,
+                )
+                sent = True
+            except Exception as e:
+                print(f"Не удалось отправить фото ({image_url}), шлю текстом: {e}", flush=True)
+
+        if not sent:
+            try:
+                await bot.send_message(
+                    CHANNEL_ID,
+                    text,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                sent = True
+            except Exception as e:
+                print(f"Ошибка отправки сообщения: {e}", flush=True)
+
+        if sent:
             seen_urls.add(item["link"])
-            print(f"Опубликовано: {title_ru[:60]}", flush=True)
-        except Exception as e:
-            print(f"Ошибка отправки: {e}", flush=True)
+            print(f"Опубликовано ({'с фото' if image_url else 'без фото'}): {title_ru[:60]}", flush=True)
+
         await asyncio.sleep(3)
 
 

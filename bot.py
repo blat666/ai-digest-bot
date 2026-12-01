@@ -25,13 +25,19 @@ PORT = int(os.environ.get("PORT", 10000))
 
 # ---- Источники RSS: название -> ссылка ----
 RSS_FEEDS = {
-    "Tproger AI": "https://tproger.ru/feed/",
-    "Habr: ИИ": "https://habr.com/ru/rss/hubs/artificial_intelligence/all/",
-    "TechCrunch AI": "https://techcrunch.com/category/artificial-intelligence/feed/",
-    "VentureBeat AI": "https://venturebeat.com/category/ai/feed/",
-    "The Verge AI": "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
-    "Wired AI": "https://www.wired.com/feed/tag/ai/latest/rss",
-    "SiliconANGLE": "https://siliconangle.com/feed/",
+    # Новости ИИ
+    "🤖 Tproger AI": "https://tproger.ru/feed/",
+    "🤖 Habr: ИИ": "https://habr.com/ru/rss/hubs/artificial_intelligence/all/",
+    "🤖 TechCrunch AI": "https://techcrunch.com/category/artificial-intelligence/feed/",
+    "🤖 VentureBeat AI": "https://venturebeat.com/category/ai/feed/",
+    "🤖 The Verge AI": "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
+    "🤖 Wired AI": "https://www.wired.com/feed/tag/ai/latest/rss",
+    "🤖 SiliconANGLE": "https://siliconangle.com/feed/",
+    # Юмор, баги и ИИ-фейлы
+    "😂 ИИ-фейлы (Reddit)": "https://www.reddit.com/r/ChatGPT/top/.rss?t=day",
+    "🤦‍♂️ Баги и софт (SoftwareGore)": "https://www.reddit.com/r/softwaregore/top/.rss?t=day",
+    "💻 IT-юмор (ProgrammerHumor)": "https://www.reddit.com/r/ProgrammerHumor/top/.rss?t=day",
+    "📰 Техно-курьёзы (The Register)": "https://www.theregister.com/offbeat/headlines.rss",
 }
 
 # ---- Настройки ----
@@ -75,26 +81,17 @@ def is_russian(text: str) -> bool:
 
 def translate_pair(title: str, summary: str) -> tuple[str, str]:
     """Переводит заголовок и описание одним запросом с запасным переводчиком."""
+    if not summary:
+        if is_russian(title):
+            return title, ""
+        translated_title = _translate_text(title)
+        return translated_title or title, ""
+
     combined = f"{title}\n|||\n{summary}"
     if is_russian(combined):
         return title, summary
 
-    translated = None
-
-    # 1. Основной переводчик (MyMemory не банит IP серверов Render так жестко, как Google)
-    try:
-        translated = MyMemoryTranslator(source="en-US", target="ru-RU").translate(combined)
-    except Exception as e:
-        print(f"MyMemory ошибка: {e}", flush=True)
-
-    # 2. Запасной переводчик (Google) с паузой
-    if not translated:
-        try:
-            time.sleep(1.5)
-            translated = GoogleTranslator(source="en", target="ru").translate(combined)
-        except Exception as e:
-            print(f"Google ошибка: {e}", flush=True)
-
+    translated = _translate_text(combined)
     if translated and "|||" in translated:
         parts = translated.split("|||", 1)
         return parts[0].strip(), parts[1].strip()
@@ -102,8 +99,28 @@ def translate_pair(title: str, summary: str) -> tuple[str, str]:
     return title, summary
 
 
+def _translate_text(text: str) -> str | None:
+    """Вспомогательная функция: пробует MyMemory, при сбое — Google."""
+    try:
+        return MyMemoryTranslator(source="en-US", target="ru-RU").translate(text)
+    except Exception as e:
+        print(f"MyMemory ошибка: {e}", flush=True)
+
+    try:
+        time.sleep(1.5)
+        return GoogleTranslator(source="en", target="ru").translate(text)
+    except Exception as e:
+        print(f"Google ошибка: {e}", flush=True)
+
+    return None
+
+
 def extract_image_from_entry(entry, link: str) -> str | None:
     """Достаёт URL картинки из RSS-записи, а если там нет — из og:image самой статьи."""
+    # 0. Прямые ссылки на картинки Reddit / Imgur
+    if any(domain in link for domain in ["i.redd.it", "i.imgur.com"]):
+        return link
+
     # 1. media_content
     media_content = entry.get("media_content", [])
     for media in media_content:
@@ -131,20 +148,20 @@ def extract_image_from_entry(entry, link: str) -> str | None:
         soup = BeautifulSoup(raw_html, "html.parser")
         for img in soup.find_all("img"):
             src = img.get("src", "")
-            # Отсеиваем трекинговые пиксели 1x1
-            if src.startswith("http") and not any(x in src.lower() for x in ["pixel", "tracker", "1x1", "avatar"]):
+            if src.startswith("http") and not any(x in src.lower() for x in ["pixel", "tracker", "1x1", "avatar", "thumb"]):
                 return src
 
-    # 5. Фоллбэк: парсим og:image со страницы первоисточника
-    try:
-        resp = requests.get(link, headers=HEADERS, timeout=7)
-        if resp.status_code == 200:
-            soup = BeautifulSoup(resp.text, "html.parser")
-            og_img = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "twitter:image"})
-            if og_img and og_img.get("content", "").startswith("http"):
-                return og_img["content"]
-    except Exception as e:
-        print(f"Не удалось получить og:image для {link}: {e}", flush=True)
+    # 5. Фоллбэк: парсим og:image со страницы первоисточника (кроме самого Reddit)
+    if "reddit.com" not in link:
+        try:
+            resp = requests.get(link, headers=HEADERS, timeout=7)
+            if resp.status_code == 200:
+                soup = BeautifulSoup(resp.text, "html.parser")
+                og_img = soup.find("meta", property="og:image") or soup.find("meta", attrs={"name": "twitter:image"})
+                if og_img and og_img.get("content", "").startswith("http"):
+                    return og_img["content"]
+        except Exception as e:
+            print(f"Не удалось получить og:image для {link}: {e}", flush=True)
 
     return None
 
@@ -156,8 +173,13 @@ def fetch_fresh_items():
 
     for source, url in RSS_FEEDS.items():
         try:
-            feed = feedparser.parse(url)
-            for entry in feed.entries[:15]:
+            resp = requests.get(url, headers=HEADERS, timeout=10)
+            feed = feedparser.parse(resp.text)
+
+            # Для Reddit берём только топ-2 поста за день, чтобы юмор не вытеснял основные новости
+            limit = 2 if "reddit.com" in url else 15
+
+            for entry in feed.entries[:limit]:
                 link = entry.get("link", "").strip()
                 if not link or link in seen_urls:
                     continue
@@ -172,7 +194,12 @@ def fetch_fresh_items():
                     sort_key = now
 
                 title = clean_html(entry.get("title", ""))[:200]
-                summary = clean_html(entry.get("summary", ""))[:300]
+
+                # У Reddit в summary лежит только технический текст "submitted by /u/...", пропускаем его
+                if "reddit.com" in url:
+                    summary = ""
+                else:
+                    summary = clean_html(entry.get("summary", ""))[:300]
 
                 items.append({
                     "source": source,
@@ -190,7 +217,7 @@ def fetch_fresh_items():
 
 
 async def post_news(bot: Bot):
-    items = fetch_fresh_items()
+    items = await asyncio.to_thread(fetch_fresh_items)
     if not items:
         print("Нет свежих новостей", flush=True)
         return
@@ -199,25 +226,32 @@ async def post_news(bot: Bot):
     print(f"Найдено {len(items)} свежих, публикую {len(posts)}", flush=True)
 
     for item in posts:
-        # Переводим заголовок и описание одним запросом (только если текст не на русском)
         title_ru, summary_ru = await asyncio.to_thread(
             translate_pair, item["title"], item["summary"]
         )
 
-        # Ищем картинку только для тех постов, которые реально идут в публикацию
         image_url = await asyncio.to_thread(
             extract_image_from_entry, item["entry"], item["link"]
         )
+
+        # Для Reddit-постов без картинки пропускаем публикацию, так как весь юмор обычно на скриншоте
+        if "reddit.com" in item["link"] and not image_url:
+            seen_urls.add(item["link"])
+            print(f"Пропущен пост Reddit без картинки: {title_ru[:50]}", flush=True)
+            continue
 
         safe_source = html.escape(item["source"])
         safe_title = html.escape(title_ru)
         safe_summary = html.escape(summary_ru)
 
+        body = f"\n\n{safe_summary}" if safe_summary else ""
+        link_label = "Смотреть тред" if "reddit.com" in item["link"] else "Читать полностью"
+
         text = (
-            f"🤖 <b>{safe_source}</b>\n\n"
-            f"<b>{safe_title}</b>\n\n"
-            f"{safe_summary}\n\n"
-            f'🔗 <a href="{item["link"]}">Читать полностью</a>'
+            f"<b>{safe_source}</b>\n\n"
+            f"<b>{safe_title}</b>"
+            f"{body}\n\n"
+            f'🔗 <a href="{item["link"]}">{link_label}</a>'
         )
 
         sent = False

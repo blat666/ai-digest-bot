@@ -26,13 +26,13 @@ PORT = int(os.environ.get("PORT", 10000))
 # ---- Источники RSS: название -> ссылка ----
 RSS_FEEDS = {
     # Новости ИИ
-    "🤖 Tproger AI": "https://tproger.ru/feed/",
+    "🤖 Tproger AI": "https://tproger.ru/tag/ai/feed/",
     "🤖 Habr: ИИ": "https://habr.com/ru/rss/hubs/artificial_intelligence/all/",
     "🤖 TechCrunch AI": "https://techcrunch.com/category/artificial-intelligence/feed/",
     "🤖 VentureBeat AI": "https://venturebeat.com/category/ai/feed/",
     "🤖 The Verge AI": "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
     "🤖 Wired AI": "https://www.wired.com/feed/tag/ai/latest/rss",
-    "🤖 SiliconANGLE": "https://siliconangle.com/feed/",
+    "🤖 SiliconANGLE AI": "https://siliconangle.com/category/ai/feed/",
     # Юмор, баги и ИИ-фейлы
     "😂 ИИ-фейлы (Reddit)": "https://www.reddit.com/r/ChatGPT/top/.rss?t=day",
     "🤦‍♂️ Баги и софт (SoftwareGore)": "https://www.reddit.com/r/softwaregore/top/.rss?t=day",
@@ -75,44 +75,43 @@ def clean_html(text: str) -> str:
 
 
 def is_russian(text: str) -> bool:
-    """Проверяет, содержит ли текст кириллицу."""
-    return bool(re.search(r"[а-яА-ЯёЁ]", text))
-
-
-def translate_pair(title: str, summary: str) -> tuple[str, str]:
-    """Переводит заголовок и описание одним запросом с запасным переводчиком."""
-    if not summary:
-        if is_russian(title):
-            return title, ""
-        translated_title = _translate_text(title)
-        return translated_title or title, ""
-
-    combined = f"{title}\n|||\n{summary}"
-    if is_russian(combined):
-        return title, summary
-
-    translated = _translate_text(combined)
-    if translated and "|||" in translated:
-        parts = translated.split("|||", 1)
-        return parts[0].strip(), parts[1].strip()
-
-    return title, summary
+    """Считаем текст русским, только если кириллицы больше, чем латиницы."""
+    cyrillic = len(re.findall(r"[а-яА-ЯёЁ]", text))
+    latin = len(re.findall(r"[a-zA-Z]", text))
+    return cyrillic > latin
 
 
 def _translate_text(text: str) -> str | None:
-    """Вспомогательная функция: пробует MyMemory, при сбое — Google."""
+    """Пробует MyMemory (до 500 символов), при сбое — Google."""
+    if not text:
+        return text
+    chunk = text[:450]
     try:
-        return MyMemoryTranslator(source="en-US", target="ru-RU").translate(text)
+        return MyMemoryTranslator(source="en-US", target="ru-RU").translate(chunk)
     except Exception as e:
         print(f"MyMemory ошибка: {e}", flush=True)
 
     try:
         time.sleep(1.5)
-        return GoogleTranslator(source="en", target="ru").translate(text)
+        return GoogleTranslator(source="en", target="ru").translate(chunk)
     except Exception as e:
         print(f"Google ошибка: {e}", flush=True)
 
     return None
+
+
+def translate_pair(title: str, summary: str) -> tuple[str, str]:
+    """Переводит заголовок и описание раздельно, чтобы не упираться в лимит 500 символов."""
+    if is_russian(f"{title} {summary}"):
+        return title, summary
+
+    title_ru = _translate_text(title) or title
+    summary_ru = ""
+    if summary:
+        time.sleep(0.5)
+        summary_ru = _translate_text(summary) or summary
+
+    return title_ru, summary_ru
 
 
 def extract_image_from_entry(entry, link: str) -> str | None:
@@ -176,7 +175,6 @@ def fetch_fresh_items():
             resp = requests.get(url, headers=HEADERS, timeout=10)
             feed = feedparser.parse(resp.text)
 
-            # Для Reddit берём только топ-2 поста за день, чтобы юмор не вытеснял основные новости
             limit = 2 if "reddit.com" in url else 15
 
             for entry in feed.entries[:limit]:
@@ -195,7 +193,6 @@ def fetch_fresh_items():
 
                 title = clean_html(entry.get("title", ""))[:200]
 
-                # У Reddit в summary лежит только технический текст "submitted by /u/...", пропускаем его
                 if "reddit.com" in url:
                     summary = ""
                 else:
@@ -222,23 +219,26 @@ async def post_news(bot: Bot):
         print("Нет свежих новостей", flush=True)
         return
 
-    posts = items[:MAX_POSTS_PER_RUN]
-    print(f"Найдено {len(items)} свежих, публикую {len(posts)}", flush=True)
+    print(f"Найдено {len(items)} свежих", flush=True)
+    published_count = 0
 
-    for item in posts:
-        title_ru, summary_ru = await asyncio.to_thread(
-            translate_pair, item["title"], item["summary"]
-        )
+    for item in items:
+        if published_count >= MAX_POSTS_PER_RUN:
+            break
 
         image_url = await asyncio.to_thread(
             extract_image_from_entry, item["entry"], item["link"]
         )
 
-        # Для Reddit-постов без картинки пропускаем публикацию, так как весь юмор обычно на скриншоте
+        # Посты с Reddit без картинки пропускаем до перевода, не тратя слот публикации
         if "reddit.com" in item["link"] and not image_url:
             seen_urls.add(item["link"])
-            print(f"Пропущен пост Reddit без картинки: {title_ru[:50]}", flush=True)
+            print(f"Пропущен пост Reddit без картинки: {item['title'][:50]}", flush=True)
             continue
+
+        title_ru, summary_ru = await asyncio.to_thread(
+            translate_pair, item["title"], item["summary"]
+        )
 
         safe_source = html.escape(item["source"])
         safe_title = html.escape(title_ru)
@@ -281,6 +281,7 @@ async def post_news(bot: Bot):
 
         if sent:
             seen_urls.add(item["link"])
+            published_count += 1
             print(f"Опубликовано ({'с фото' if image_url else 'без фото'}): {title_ru[:60]}", flush=True)
 
         await asyncio.sleep(3)
@@ -294,7 +295,14 @@ async def run_bot():
         print(f"Токен действителен: @{me.username}", flush=True)
 
         scheduler = AsyncIOScheduler()
-        scheduler.add_job(post_news, "interval", minutes=POST_INTERVAL_MINUTES, args=[bot])
+        scheduler.add_job(
+            post_news,
+            "interval",
+            minutes=POST_INTERVAL_MINUTES,
+            args=[bot],
+            max_instances=1,
+            coalesce=True,
+        )
         scheduler.start()
         print("Бот запущен, планировщик работает", flush=True)
 

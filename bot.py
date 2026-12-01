@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 import feedparser
 import requests
 from bs4 import BeautifulSoup
-from deep_translator import GoogleTranslator, MyMemoryTranslator
+from deep_translator import GoogleTranslator
 from flask import Flask
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
@@ -21,6 +21,7 @@ load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 PORT = int(os.environ.get("PORT", 10000))
 
 # ---- Источники RSS: название -> ссылка ----
@@ -81,63 +82,97 @@ def is_russian(text: str) -> bool:
     return cyrillic > latin
 
 
-def _translate_text(text: str) -> str | None:
-    """Пробует MyMemory (до 500 символов), при сбое — Google."""
-    if not text:
-        return text
-    chunk = text[:450]
-    try:
-        return MyMemoryTranslator(source="en-US", target="ru-RU").translate(chunk)
-    except Exception as e:
-        print(f"MyMemory ошибка: {e}", flush=True)
+def _translate_with_gemini(title: str, summary: str) -> tuple[str, str] | None:
+    """Переводит заголовок и описание на живой русский язык через Gemini API."""
+    if not GEMINI_API_KEY:
+        return None
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    prompt = (
+        "Переведи заголовок и краткое описание IT/ИИ-новости с английского на естественный русский язык "
+        "для Telegram-канала. Сохраняй термины (LLM, API, GPU и т.д.). "
+        "Верни ответ СТРОГО в две строки без лишних комментариев и кавычек:\n"
+        "TITLE: <переведённый заголовок>\n"
+        "SUMMARY: <переведённое описание или пусто, если его нет>\n\n"
+        f"Исходный заголовок: {title}\n"
+        f"Исходное описание: {summary}"
+    )
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.2},
+    }
 
     try:
-        time.sleep(1.5)
-        return GoogleTranslator(source="en", target="ru").translate(chunk)
+        resp = requests.post(url, json=payload, timeout=15)
+        if resp.status_code == 200:
+            data = resp.json()
+            reply = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            t_ru, s_ru = title, summary
+            for line in reply.splitlines():
+                if line.startswith("TITLE:"):
+                    t_ru = line.replace("TITLE:", "", 1).strip()
+                elif line.startswith("SUMMARY:"):
+                    s_ru = line.replace("SUMMARY:", "", 1).strip()
+            return t_ru, (s_ru if summary else "")
+        else:
+            print(f"Gemini API ошибка {resp.status_code}: {resp.text[:150]}", flush=True)
     except Exception as e:
-        print(f"Google ошибка: {e}", flush=True)
+        print(f"Gemini API исключение: {e}", flush=True)
 
     return None
 
 
+def _translate_fallback(text: str) -> str | None:
+    """Запасной переводчик через GoogleTranslator."""
+    if not text:
+        return text
+    try:
+        return GoogleTranslator(source="en", target="ru").translate(text[:450])
+    except Exception as e:
+        print(f"Google fallback ошибка: {e}", flush=True)
+        return None
+
+
 def translate_pair(title: str, summary: str) -> tuple[str, str]:
-    """Переводит заголовок и описание раздельно, чтобы не упираться в лимит 500 символов."""
+    """Переводит заголовок и описание на русский."""
     if is_russian(f"{title} {summary}"):
         return title, summary
 
-    title_ru = _translate_text(title) or title
+    # 1. Основной переводчик по API-ключу (не зависит от бана IP Render)
+    gemini_res = _translate_with_gemini(title, summary)
+    if gemini_res:
+        return gemini_res
+
+    # 2. Запасной переводчик
+    title_ru = _translate_fallback(title) or title
     summary_ru = ""
     if summary:
-        time.sleep(0.5)
-        summary_ru = _translate_text(summary) or summary
+        time.sleep(1)
+        summary_ru = _translate_fallback(summary) or summary
 
     return title_ru, summary_ru
 
 
 def extract_image_from_entry(entry, link: str) -> str | None:
     """Достаёт URL картинки из RSS-записи, а если там нет — из og:image самой статьи."""
-    # 0. Прямые ссылки на картинки Reddit / Imgur
     if any(domain in link for domain in ["i.redd.it", "i.imgur.com"]):
         return link
 
-    # 1. media_content
     media_content = entry.get("media_content", [])
     for media in media_content:
         url = media.get("url", "")
         if url and ("image" in media.get("type", "image") or url.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))):
             return url
 
-    # 2. media_thumbnail
     media_thumb = entry.get("media_thumbnail", [])
     if media_thumb and media_thumb[0].get("url"):
         return media_thumb[0]["url"]
 
-    # 3. enclosures
     for enc in entry.get("enclosures", []):
         if "image" in enc.get("type", "") and enc.get("href"):
             return enc["href"]
 
-    # 4. Тег <img> внутри HTML-описания или контента в RSS
     raw_html = ""
     if entry.get("content"):
         raw_html += entry["content"][0].get("value", "")
@@ -150,7 +185,6 @@ def extract_image_from_entry(entry, link: str) -> str | None:
             if src.startswith("http") and not any(x in src.lower() for x in ["pixel", "tracker", "1x1", "avatar", "thumb"]):
                 return src
 
-    # 5. Фоллбэк: парсим og:image со страницы первоисточника (кроме самого Reddit)
     if "reddit.com" not in link:
         try:
             resp = requests.get(link, headers=HEADERS, timeout=7)
@@ -230,7 +264,6 @@ async def post_news(bot: Bot):
             extract_image_from_entry, item["entry"], item["link"]
         )
 
-        # Посты с Reddit без картинки пропускаем до перевода, не тратя слот публикации
         if "reddit.com" in item["link"] and not image_url:
             seen_urls.add(item["link"])
             print(f"Пропущен пост Reddit без картинки: {item['title'][:50]}", flush=True)
@@ -284,7 +317,7 @@ async def post_news(bot: Bot):
             published_count += 1
             print(f"Опубликовано ({'с фото' if image_url else 'без фото'}): {title_ru[:60]}", flush=True)
 
-        await asyncio.sleep(3)
+        await asyncio.sleep(4)
 
 
 async def run_bot():

@@ -2,6 +2,7 @@ import asyncio
 import html
 import os
 import re
+import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -42,9 +43,10 @@ RSS_FEEDS = {
 }
 
 # ---- Настройки ----
-MAX_POSTS_PER_RUN = 3
-FRESH_HOURS = 24
-POST_INTERVAL_MINUTES = 1
+MAX_POSTS_PER_RUN = 1
+FRESH_HOURS = 3
+POST_INTERVAL_MINUTES = 30
+DB_PATH = "history.db"
 
 GEMINI_MODELS = [
     "gemini-3.1-flash-lite-preview",
@@ -59,8 +61,72 @@ HEADERS = {
     )
 }
 
+STOP_WORDS = {
+    "как", "что", "для", "при", "или", "без", "под", "над", "про", "это", "все", "его", "она", "они",
+    "the", "and", "for", "with", "that", "from", "into", "over", "after", "new", "its", "are", "was",
+    "will", "can", "now", "more", "about", "how", "why", "what", "who", "says", "said",
+}
+
 app = Flask(__name__)
-seen_urls = set()
+
+
+# ---- Работа с историей (SQLite) ----
+def init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS published (
+                url TEXT PRIMARY KEY,
+                title TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+
+def is_url_seen(url: str) -> bool:
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute("SELECT 1 FROM published WHERE url = ?", (url,))
+        return cur.fetchone() is not None
+
+
+def get_recent_titles(limit: int = 40) -> list[str]:
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute("SELECT title FROM published ORDER BY rowid DESC LIMIT ?", (limit,))
+        return [row[0] for row in cur.fetchall() if row[0]]
+
+
+def mark_as_seen(url: str, title: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO published (url, title) VALUES (?, ?)",
+            (url, title),
+        )
+        conn.execute(
+            "DELETE FROM published WHERE rowid NOT IN (SELECT rowid FROM published ORDER BY rowid DESC LIMIT 500)"
+        )
+
+
+def _tokenize(text: str) -> set[str]:
+    words = re.findall(r"[a-zA-Zа-яА-ЯёЁ0-9]{3,}", text.lower())
+    return {w for w in words if w not in STOP_WORDS}
+
+
+def is_duplicate_topic(new_title: str, recent_titles: list[str]) -> bool:
+    """Проверяет, не публиковалась ли уже новость на эту же тему из другого источника."""
+    new_tokens = _tokenize(new_title)
+    if len(new_tokens) < 2:
+        return False
+
+    for old_title in recent_titles:
+        old_tokens = _tokenize(old_title)
+        if not old_tokens:
+            continue
+        overlap = len(new_tokens & old_tokens)
+        similarity = overlap / min(len(new_tokens), len(old_tokens))
+        if similarity >= 0.5:
+            return True
+    return False
 
 
 @app.route("/")
@@ -216,146 +282,11 @@ def fetch_fresh_items():
             resp = requests.get(url, headers=HEADERS, timeout=10)
             feed = feedparser.parse(resp.text)
 
-            limit = 2 if "reddit.com" in url else 15
+            limit = 2 if "reddit.com" in url else 10
 
             for entry in feed.entries[:limit]:
                 link = entry.get("link", "").strip()
-                if not link or link in seen_urls:
+                if not link or is_url_seen(link):
                     continue
 
-                published = entry.get("published_parsed") or entry.get("updated_parsed")
-                if published:
-                    pub_dt = datetime(*published[:6], tzinfo=timezone.utc)
-                    if pub_dt < threshold:
-                        continue
-                    sort_key = pub_dt
-                else:
-                    sort_key = now
-
-                title = clean_html(entry.get("title", ""))[:200]
-
-                if "reddit.com" in url:
-                    summary = ""
-                else:
-                    summary = clean_html(entry.get("summary", ""))[:300]
-
-                items.append({
-                    "source": source,
-                    "title": title,
-                    "summary": summary,
-                    "link": link,
-                    "entry": entry,
-                    "sort_key": sort_key,
-                })
-        except Exception as e:
-            print(f"Ошибка RSS {source}: {e}", flush=True)
-
-    items.sort(key=lambda x: x["sort_key"], reverse=True)
-    return items
-
-
-async def post_news(bot: Bot):
-    items = await asyncio.to_thread(fetch_fresh_items)
-    if not items:
-        print("Нет свежих новостей", flush=True)
-        return
-
-    print(f"Найдено {len(items)} свежих", flush=True)
-    published_count = 0
-
-    for item in items:
-        if published_count >= MAX_POSTS_PER_RUN:
-            break
-
-        image_url = await asyncio.to_thread(
-            extract_image_from_entry, item["entry"], item["link"]
-        )
-
-        if "reddit.com" in item["link"] and not image_url:
-            seen_urls.add(item["link"])
-            print(f"Пропущен пост Reddit без картинки: {item['title'][:50]}", flush=True)
-            continue
-
-        title_ru, summary_ru = await asyncio.to_thread(
-            translate_pair, item["title"], item["summary"]
-        )
-
-        safe_source = html.escape(item["source"])
-        safe_title = html.escape(title_ru)
-        safe_summary = html.escape(summary_ru)
-
-        body = f"\n\n{safe_summary}" if safe_summary else ""
-        link_label = "Смотреть тред" if "reddit.com" in item["link"] else "Читать полностью"
-
-        text = (
-            f"<b>{safe_source}</b>\n\n"
-            f"<b>{safe_title}</b>"
-            f"{body}\n\n"
-            f'🔗 <a href="{item["link"]}">{link_label}</a>'
-        )
-
-        sent = False
-        if image_url:
-            try:
-                await bot.send_photo(
-                    CHANNEL_ID,
-                    photo=image_url,
-                    caption=text,
-                    parse_mode=ParseMode.HTML,
-                )
-                sent = True
-            except Exception as e:
-                print(f"Не удалось отправить фото ({image_url}), шлю текстом: {e}", flush=True)
-
-        if not sent:
-            try:
-                await bot.send_message(
-                    CHANNEL_ID,
-                    text,
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                )
-                sent = True
-            except Exception as e:
-                print(f"Ошибка отправки сообщения: {e}", flush=True)
-
-        if sent:
-            seen_urls.add(item["link"])
-            published_count += 1
-            print(f"Опубликовано ({'с фото' if image_url else 'без фото'}): {title_ru[:60]}", flush=True)
-
-        await asyncio.sleep(4)
-
-
-async def run_bot():
-    try:
-        print(f"Старт бота. CHANNEL_ID={CHANNEL_ID}", flush=True)
-        bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-        me = await bot.get_me()
-        print(f"Токен действителен: @{me.username}", flush=True)
-
-        scheduler = AsyncIOScheduler()
-        scheduler.add_job(
-            post_news,
-            "interval",
-            minutes=POST_INTERVAL_MINUTES,
-            args=[bot],
-            max_instances=1,
-            coalesce=True,
-        )
-        scheduler.start()
-        print("Бот запущен, планировщик работает", flush=True)
-
-        await asyncio.Event().wait()
-    except Exception as e:
-        print(f"КРИТИЧЕСКАЯ ОШИБКА: {e}", flush=True)
-
-
-def start_bot_thread():
-    asyncio.run(run_bot())
-
-
-if __name__ == "__main__":
-    bot_thread = threading.Thread(target=start_bot_thread, daemon=True)
-    bot_thread.start()
-    app.run(host="0.0.0.0", port=PORT)
+                published = entry
